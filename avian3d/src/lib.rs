@@ -153,23 +153,40 @@ struct SensedHit<'a> {
     )>,
 }
 
-/// The ground a [`TnuaProximitySensor`] would count along a ray, by the rule its casts sense
-/// with.
+/// The ground a [`TnuaProximitySensor`] would count, by the rule its casts sense with.
 ///
-/// Use [`ground_proximity_along_ray`](Self::ground_proximity_along_ray) to find it, such as
-/// under a sensor's cast origin when it casts a shape.
+/// Use [`sense_ground`](Self::sense_ground) to sense again outside the sensing step, and
+/// [`ground_proximity_along_ray`](Self::ground_proximity_along_ray) to find the ground along a ray,
+/// such as under a sensor's cast origin when it casts a shape.
 #[derive(SystemParam)]
 pub struct TnuaAvian3dSensorCasts<'w, 's> {
     casts: SensorCasts<'w, 's>,
-    sensor_query: Query<'w, 's, (&'static TnuaProximitySensor, &'static TnuaSensorOf)>,
+    #[allow(clippy::type_complexity)]
+    sensor_query: Query<
+        'w,
+        's,
+        (
+            &'static TnuaProximitySensor,
+            &'static TnuaSensorOf,
+            Option<&'static TnuaAvian3dSensorShape>,
+        ),
+    >,
 }
 
 impl TnuaAvian3dSensorCasts<'_, '_> {
+    /// What `sensor` would output if it sensed now, from the current pose of the entity it senses
+    /// for, such as after that entity was moved outside the sensing step. `None` when no hit
+    /// counts as ground, or `sensor` is no positioned entity's sensor.
+    pub fn sense_ground(&self, sensor: Entity) -> Option<TnuaProximitySensorOutput> {
+        let (sensor, &TnuaSensorOf(owner), shape) = self.sensor_query.get(sensor).ok()?;
+        self.casts.sense(owner, sensor, shape, |_| {})
+    }
+
     /// The distance, along a ray from `sensor`'s cast origin in its cast direction and within its
     /// cast range, to the nearest hit `sensor` would count as ground for the entity it senses
     /// for. `None` when no hit counts, or `sensor` is no positioned entity's sensor.
     pub fn ground_proximity_along_ray(&self, sensor: Entity) -> Option<Float> {
-        let (sensor, &TnuaSensorOf(owner)) = self.sensor_query.get(sensor).ok()?;
+        let (sensor, &TnuaSensorOf(owner), _) = self.sensor_query.get(sensor).ok()?;
         self.casts.ground_proximity_along_ray(owner, sensor)
     }
 }
@@ -213,6 +230,145 @@ struct SensorCasts<'w, 's> {
 }
 
 impl SensorCasts<'_, '_> {
+    /// The nearest hit along `sensor`'s cast from `owner`'s current pose that counts as ground,
+    /// with each ghost hit passed to `on_ghost`.
+    fn sense(
+        &self,
+        owner: Entity,
+        sensor: &TnuaProximitySensor,
+        shape: Option<&TnuaAvian3dSensorShape>,
+        mut on_ghost: impl FnMut(TnuaProximitySensorOutput),
+    ) -> Option<TnuaProximitySensorOutput> {
+        let (position, rotation, collider, owner_shape, _) = self.owner_query.get(owner).ok()?;
+        let cast_origin = cast_origin(position, rotation, collider, sensor);
+        let cast_direction = sensor.cast_direction;
+
+        struct CastResult {
+            entity: Entity,
+            proximity: Float,
+            intersection_point: Vector3,
+            normal: Dir3,
+        }
+
+        let owner_layers = self.owner_layers(owner);
+
+        let mut final_sensor_output = None;
+        let mut apply_cast = |cast_result: CastResult| {
+            let CastResult {
+                entity,
+                proximity,
+                intersection_point,
+                normal,
+            } = cast_result;
+
+            let Some(SensedHit {
+                kind,
+                kinematic_data,
+            }) = self.classify_hit(owner, owner_layers, entity)
+            else {
+                return;
+            };
+
+            let entity_linvel;
+            let entity_angvel;
+            if let Some((
+                entity_position,
+                entity_linear_velocity,
+                entity_angular_velocity,
+                rigid_body,
+            )) = kinematic_data
+            {
+                if rigid_body == Some(&RigidBody::Static) {
+                    entity_angvel = Vector3::ZERO;
+                    entity_linvel = Vector3::ZERO;
+                } else {
+                    entity_angvel = entity_angular_velocity.0.adjust_precision();
+                    entity_linvel = entity_linear_velocity.0.adjust_precision()
+                        + if 0.0 < entity_angvel.length_squared() {
+                            let relative_point =
+                                intersection_point - entity_position.adjust_precision();
+                            // NOTE: no need to project relative_point on the
+                            // rotation plane, it will not affect the cross
+                            // product.
+                            entity_angvel.cross(relative_point)
+                        } else {
+                            Vector3::ZERO
+                        };
+                }
+            } else {
+                entity_angvel = Vector3::ZERO;
+                entity_linvel = Vector3::ZERO;
+            }
+            let sensor_output = TnuaProximitySensorOutput {
+                entity,
+                proximity,
+                normal,
+                entity_linvel,
+                entity_angvel,
+            };
+
+            match kind {
+                SensedHitKind::Ghost => {
+                    on_ghost(sensor_output);
+                }
+                SensedHitKind::Ground => {
+                    if final_sensor_output.as_ref().is_none_or(
+                        |nearest: &TnuaProximitySensorOutput| {
+                            sensor_output.proximity < nearest.proximity
+                        },
+                    ) {
+                        final_sensor_output = Some(sensor_output);
+                    }
+                }
+            }
+        };
+
+        if let Some(TnuaAvian3dSensorShape(shape)) = shape.or(owner_shape) {
+            // TODO: can I bake `owner_rotation` into
+            // `sensor.cast_shape_rotation`?
+            let owner_rotation = Quaternion::from_axis_angle(
+                cast_direction.adjust_precision(),
+                rotation
+                    .to_scaled_axis()
+                    .dot(cast_direction.adjust_precision()),
+            );
+            self.spatial_query.shape_hits_callback(
+                shape,
+                cast_origin,
+                owner_rotation.mul_quat(sensor.cast_shape_rotation.adjust_precision()),
+                cast_direction,
+                &ShapeCastConfig {
+                    max_distance: sensor.cast_range,
+                    ignore_origin_penetration: true,
+                    ..default()
+                },
+                &query_filter(owner),
+                |shape_hit_data| {
+                    apply_cast(CastResult {
+                        entity: shape_hit_data.entity,
+                        proximity: shape_hit_data.distance,
+                        intersection_point: shape_hit_data.point1,
+                        normal: Dir3::new(shape_hit_data.normal1.f32())
+                            .unwrap_or_else(|_| -cast_direction),
+                    });
+                    true
+                },
+            );
+        } else {
+            self.ray_hits(owner, cast_origin, sensor, |ray_hit_data| {
+                apply_cast(CastResult {
+                    entity: ray_hit_data.entity,
+                    proximity: ray_hit_data.distance,
+                    intersection_point: cast_origin
+                        + ray_hit_data.distance * cast_direction.adjust_precision(),
+                    normal: Dir3::new(ray_hit_data.normal.f32())
+                        .unwrap_or_else(|_| -cast_direction),
+                });
+            });
+        }
+        final_sensor_output
+    }
+
     fn ground_proximity_along_ray(
         &self,
         owner: Entity,
@@ -366,149 +522,23 @@ fn update_proximity_sensors_system(
 ) {
     sensor_query.par_iter_mut().for_each(
         |(mut sensor, &TnuaSensorOf(owner_entity), shape, mut ghost_sensor)| {
-            let Ok((position, rotation, collider, owner_shape, tnua_toggle)) =
-                casts.owner_query.get(owner_entity)
-            else {
+            let Ok((.., tnua_toggle)) = casts.owner_query.get(owner_entity) else {
                 return;
             };
-            let shape = shape.or(owner_shape);
             match tnua_toggle.copied().unwrap_or_default() {
                 TnuaToggle::Disabled => return,
                 TnuaToggle::SenseOnly => {}
                 TnuaToggle::Enabled => {}
             }
 
-            let cast_origin = cast_origin(position, rotation, collider, &*sensor);
-            let cast_direction = sensor.cast_direction;
-
-            struct CastResult {
-                entity: Entity,
-                proximity: Float,
-                intersection_point: Vector3,
-                normal: Dir3,
-            }
-
-            let owner_layers = casts.owner_layers(owner_entity);
-
-            let mut final_sensor_output = None;
             if let Some(ghost_sensor) = ghost_sensor.as_mut() {
                 ghost_sensor.0.clear();
             }
-            let mut apply_cast = |cast_result: CastResult| {
-                let CastResult {
-                    entity,
-                    proximity,
-                    intersection_point,
-                    normal,
-                } = cast_result;
-
-                let Some(SensedHit {
-                    kind,
-                    kinematic_data,
-                }) = casts.classify_hit(owner_entity, owner_layers, entity)
-                else {
-                    return;
-                };
-
-                let entity_linvel;
-                let entity_angvel;
-                if let Some((
-                    entity_position,
-                    entity_linear_velocity,
-                    entity_angular_velocity,
-                    rigid_body,
-                )) = kinematic_data
-                {
-                    if rigid_body == Some(&RigidBody::Static) {
-                        entity_angvel = Vector3::ZERO;
-                        entity_linvel = Vector3::ZERO;
-                    } else {
-                        entity_angvel = entity_angular_velocity.0.adjust_precision();
-                        entity_linvel = entity_linear_velocity.0.adjust_precision()
-                            + if 0.0 < entity_angvel.length_squared() {
-                                let relative_point =
-                                    intersection_point - entity_position.adjust_precision();
-                                // NOTE: no need to project relative_point on the
-                                // rotation plane, it will not affect the cross
-                                // product.
-                                entity_angvel.cross(relative_point)
-                            } else {
-                                Vector3::ZERO
-                            };
-                    }
-                } else {
-                    entity_angvel = Vector3::ZERO;
-                    entity_linvel = Vector3::ZERO;
+            let final_sensor_output = casts.sense(owner_entity, &sensor, shape, |ghost_hit| {
+                if let Some(ghost_sensor) = ghost_sensor.as_mut() {
+                    ghost_sensor.0.push(ghost_hit);
                 }
-                let sensor_output = TnuaProximitySensorOutput {
-                    entity,
-                    proximity,
-                    normal,
-                    entity_linvel,
-                    entity_angvel,
-                };
-
-                match kind {
-                    SensedHitKind::Ghost => {
-                        if let Some(ghost_sensor) = ghost_sensor.as_mut() {
-                            ghost_sensor.0.push(sensor_output);
-                        }
-                    }
-                    SensedHitKind::Ground => {
-                        if final_sensor_output.as_ref().is_none_or(
-                            |nearest: &TnuaProximitySensorOutput| {
-                                sensor_output.proximity < nearest.proximity
-                            },
-                        ) {
-                            final_sensor_output = Some(sensor_output);
-                        }
-                    }
-                }
-            };
-
-            if let Some(TnuaAvian3dSensorShape(shape)) = shape {
-                // TODO: can I bake `owner_rotation` into
-                // `sensor.cast_shape_rotation`?
-                let owner_rotation = Quaternion::from_axis_angle(
-                    cast_direction.adjust_precision(),
-                    rotation
-                        .to_scaled_axis()
-                        .dot(cast_direction.adjust_precision()),
-                );
-                casts.spatial_query.shape_hits_callback(
-                    shape,
-                    cast_origin,
-                    owner_rotation.mul_quat(sensor.cast_shape_rotation.adjust_precision()),
-                    cast_direction,
-                    &ShapeCastConfig {
-                        max_distance: sensor.cast_range,
-                        ignore_origin_penetration: true,
-                        ..default()
-                    },
-                    &query_filter(owner_entity),
-                    |shape_hit_data| {
-                        apply_cast(CastResult {
-                            entity: shape_hit_data.entity,
-                            proximity: shape_hit_data.distance,
-                            intersection_point: shape_hit_data.point1,
-                            normal: Dir3::new(shape_hit_data.normal1.f32())
-                                .unwrap_or_else(|_| -cast_direction),
-                        });
-                        true
-                    },
-                );
-            } else {
-                casts.ray_hits(owner_entity, cast_origin, &*sensor, |ray_hit_data| {
-                    apply_cast(CastResult {
-                        entity: ray_hit_data.entity,
-                        proximity: ray_hit_data.distance,
-                        intersection_point: cast_origin
-                            + ray_hit_data.distance * cast_direction.adjust_precision(),
-                        normal: Dir3::new(ray_hit_data.normal.f32())
-                            .unwrap_or_else(|_| -cast_direction),
-                    });
-                });
-            }
+            });
             if let Some(ghost_sensor) = ghost_sensor.as_mut() {
                 if let Some(nearest) = final_sensor_output.as_ref() {
                     ghost_sensor
